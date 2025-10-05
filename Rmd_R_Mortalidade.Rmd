@@ -1,0 +1,270 @@
+---
+title: "R for Data Science"
+author: "Victor Amorim"
+date: "2025-10-04"
+output: html_document
+---
+
+O objetivo do trabalho é calcular a taxa de mortalidade por doenças crônicas não
+transmissíveis por habitantes na faixo de 30 a 69 anos no Brasil (série temporal).
+
+As bases são de origem do tabnet - DATASUS
+
+Isso será feito por meio do uso de duas base de dados. 
+1 - População por municípios
+
+Link: http://tabnet.datasus.gov.br/cgi/deftohtm.exe?ibge/cnv/popsvs2024br.def
+
+Selecionar: MUNICIPIO; ANO; POP RESIDENTE; SERIE HISTORICA TODA
+            IDADE SIMPLES -> 30 A 69 ANOS
+
+2 - Óbitos por municípios
+
+Link: http://tabnet.datasus.gov.br/cgi/deftohtm.exe?sim/cnv/obt10br.def
+
+Selecionar: MUNICIPIO; ANO OBITO; RESIDENCIA; SERIE HISTORICA TODA
+            Em CATEGORIA CID - 10 : (I00 - I99), (E10-E14), (C00-C97), (J30-J98 exceto J36)
+
+Ambas bases já foram baixadas em sua origem com alguns filtros, por exemplo o filtro de
+idade e o filtro das doenças não transmissíveis.
+
+# Início
+
+```{r}
+# Pacotes
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(readxl)
+library(clipr)
+library(ggplot2)
+```
+
+# Glossário
+
+municipios_pop = base de dados com populacao por municipio
+municipios_pop_clean = municipios_pop após aplicação da tratativa
+municipios_pop_long = municipios_pop_clean após colocar no formato "long"
+
+municipios_obitos = base de dados com os obitos por municipio
+municipios_obitos_clean = municipios_obitos após aplicação da tratativa
+municipios_obitos_long = municipios_obitos_clean após colocar no formato "long"
+
+df_merge = df popupacao long e df obitos long dps de um inner join
+df_consolidado = df_merge dps de agregar os numeros de todos os municipios por ano
+df_taxa_ano = df dps de calcular a taxa de mortalidade
+
+# BASE 1 - POPULAÇÃO 30-69 (Municípios)
+
+## 1) Ler a base de municípios
+
+```{r}
+municipios_pop <- read.csv2("C:\\Users\\victo\\OneDrive\\Graduação EPGE\\Graduação Período 8\\R for data science\\Base de Dados\\qtd_datasus_população_30_69_mun_2000_2024.csv",
+                        fileEncoding = "latin1",
+                        skip = 4) #Pop por município
+```
+
+## 2) Limpeza
+- remove colunas "Total..."
+- remove linhas de cabeçalho/rodapé com "MUNICI"
+- remove prefixo "X" das colunas de ano (X2000 -> 2000)
+- extrai código municipio da PRIMEIRA coluna
+```{r}
+municipios_pop_clean <- municipios_pop %>%
+  select(-starts_with("Total")) %>%
+  filter(!grepl("MUNICI", .[[1]], ignore.case = TRUE)) %>%
+  rename_with(~ gsub("^X", "", .x), starts_with("X")) %>%
+  mutate(
+    codigo_municipio = suppressWarnings(as.numeric(stringr::str_extract(.[[1]], "^\\d{6}")))
+  ) %>%
+  select(-1) %>%                      
+  relocate(codigo_municipio, .before = 1)  
+```
+
+## 3) Wide -> Long
+
+```{r}
+municipios_pop_long <- municipios_pop_clean %>%
+  pivot_longer(
+    cols = -codigo_municipio,
+    names_to = "ano",
+    values_to = "populacao"
+  ) %>%
+  mutate(
+    ano = as.integer(ano),  
+    populacao   = suppressWarnings(as.numeric(populacao))
+  ) %>%
+  mutate(populacao = replace_na(populacao, 0)) %>%
+  arrange(codigo_municipio, ano)
+
+municipios_pop_long <- municipios_pop_long %>%
+  drop_na()
+```
+
+# BASE 2 - ÓBITOS 30-69 ANOS (MUNICIPIOS)
+
+## 1) Ler a base de municípios
+```{r}
+municipios_obitos <- read.csv2("C:\\Users\\victo\\OneDrive\\Graduação EPGE\\Graduação Período 8\\R for data science\\Base de Dados\\qtd_datasus_obitos_dcnt_30_69_mun_1996_2023.csv",
+                                    fileEncoding = "latin1",
+                                    skip = 4) # OBITOS por DCNT por município
+```
+
+## 2) Limpeza
+- remove colunas "Total..."
+- remove linhas de cabeçalho/rodapé com "MUNICI"
+- remove prefixo "X" das colunas de ano (X1996 -> 1996)
+- extrai código municipio da PRIMEIRA coluna
+```{r}
+municipios_obitos_clean <- municipios_obitos %>%
+  select(-starts_with("Total")) %>%
+  filter(!grepl("MUNICI", .[[1]], ignore.case = TRUE)) %>%
+  rename_with(~ gsub("^X", "", .x), starts_with("X")) %>%
+  mutate(
+    codigo_municipio = suppressWarnings(as.numeric(stringr::str_extract(.[[1]], "^\\d{6}")))
+  ) %>%
+  select(-1) %>%                      
+  relocate(codigo_municipio, .before = 1)  
+```
+
+## 3) Wide -> Long
+```{r}
+municipios_obitos_long <- municipios_obitos_clean %>%
+  pivot_longer(
+    cols = -codigo_municipio,
+    names_to = "ano",
+    values_to = "obitos"
+  ) %>%
+  mutate(
+    ano   = as.integer(ano),  
+    obitos = suppressWarnings(as.numeric(obitos))
+  ) %>%
+  mutate(obitos = replace_na(obitos, 0)) %>%
+  arrange(codigo_municipio, ano)
+
+municipios_obitos_long <- municipios_obitos_long %>%
+  drop_na()
+```
+
+# Calculando o Indicador
+
+## Fazendo o merge (inner join) entre óbitos e população
+```{r}
+df_merge <- inner_join(
+  municipios_obitos_long,
+  municipios_pop_long,
+  by = c("codigo_municipio", "ano")
+)
+```
+
+## Consolidando os dados (fazendo um agregado por ano)
+
+```{r}
+df_consolidado_ano <- df_merge %>%
+  group_by(ano) %>%
+  summarise(
+    populacao = sum(populacao, na.rm = TRUE),
+    obitos    = sum(obitos,    na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(ano)
+```
+
+## Calculando o Indicador - taxa de mortalidade a cada 100k habitantes
+```{r}
+df_taxa_ano <- df_consolidado_ano %>%
+  mutate(taxa_mortalidade = round((obitos / populacao) * 100000, 0))
+```
+
+# Gráficos
+
+## Gráfico 1 - Gráfico de tendência da taxa de mortalidade ao longo dos anos
+
+```{r}
+ggplot(df_taxa_ano, aes(x = ano, y = taxa_mortalidade)) +
+  geom_line(color = "red", size = 1.2) +
+  geom_point(color = "red", size = 2) +
+  labs(
+    title = "Evolução da Taxa de Mortalidade por DCNT (30–69 anos)",
+    x = NULL,
+    y = "Taxa por 100 mil habitantes"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.line = element_line(color = "black"),
+    axis.title.y = element_text(face = "bold", size = 13),
+    axis.title.x = element_text(face = "bold", size = 13),
+    axis.text = element_text(size = 11)
+  )
+```
+
+O gráfico mostra a evolução da taxa de mortalidade por Doenças Crônicas Não Transmissíveis (DCNT) entre pessoas de 30 a 69 anos ao longo dos anos de 2000 a 2023.
+
+Observa-se que, embora haja oscilações anuais, a tendência geral é de aumento gradual da taxa de mortalidade no período analisado. Entre 2000 e 2010, a variação foi relativamente moderada, com pequenas flutuações, exceto entre 2005 e 2006. A partir de 2015, percebe-se uma maior instabilidade, culminando em um pico expressivo por volta de 2022, indicando um agravamento recente da mortalidade por DCNT nessa faixa etária.
+
+
+## Gráfico 2 - Variação percentual da taxa de mortalidade por ano
+
+```{r}
+df_taxa_ano %>%
+  arrange(ano) %>%
+  mutate(var_percentual = ((taxa_mortalidade - dplyr::lag(taxa_mortalidade)) / dplyr::lag(taxa_mortalidade)) * 100) %>%
+  ggplot(aes(x = ano, y = var_percentual)) +
+  geom_col(fill = "darkred") +
+  geom_hline(yintercept = 0, color = "gray") +
+  geom_text(aes(label = round(var_percentual, 1),
+                vjust = ifelse(var_percentual >= 0, -0.5, 1.5)),
+            size = 3.5) +
+  labs(
+    title = "Variação percentual anual da Taxa de Mortalidade por DCNT (30–69 anos)",
+    x = NULL,
+    y = "% de variação"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+    panel.grid = element_blank(),
+    axis.text.x = element_text(face = "bold", size = 12),
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.title.y = element_text(face = "bold", size = 13)
+  )
+```
+
+O gráfico mostra a variação percentual anual da taxa de mortalidade por Doenças Crônicas Não Transmissíveis (DCNT) entre pessoas de 30 a 69 anos, no período de 2000 a 2023.
+
+Observa-se que a taxa de mortalidade apresenta oscilações frequentes, com anos de crescimento e de redução alternando-se ao longo do tempo.
+
+Entre 2003 e 2006, houve um aumento expressivo nas taxas, chegando a um pico de +3,1%. Após 2010, o comportamento torna-se mais instável, com pequenas variações positivas e negativas. A partir de 2019, nota-se uma nova elevação significativa, culminando em +3,4% em 2022, seguida de uma forte queda em 2023 (-2,2%)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
